@@ -1,6 +1,8 @@
 import express, { Request, Response } from 'express';
 import axios from 'axios';
 import crypto from 'crypto';
+import FormData from 'form-data';
+import multer from 'multer';
 import dotenv from 'dotenv';
 dotenv.config();
 import
@@ -37,6 +39,13 @@ function decodeAndVerifyState(stateParam: string)
 
 const router = express.Router();
 
+const upload = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+        fileSize: 10 * 1024 * 1024, // 10 MB per file
+        files: 10
+    }
+});
 
 
 
@@ -176,45 +185,109 @@ async function refreshZohoToken(refreshToken: string)
     }
 }
 
-// Step 4: Send email
-router.post('/zoho/send-email', async (req: Request, res: Response) =>
+async function getValidZohoAuth(organizationId: string)
 {
-    const { organizationId, to, subject, body, cc, bcc } = req.body;
+    const credentials = await getZohoCredentials(organizationId);
+    if (!credentials) {
+        throw new Error('Zoho account not connected');
+    }
+
+    let accessToken = credentials.accessToken;
+    if (Date.now() >= credentials.expiresAt - 60000) {
+        const newTokens = await refreshZohoToken(credentials.refreshToken);
+        accessToken = newTokens.accessToken;
+        await updateZohoTokens(organizationId, newTokens);
+    }
+
+    return { credentials, accessToken };
+}
+
+// Step 4a: List folders for the authenticated account
+router.get('/zoho/folders', async (req: Request, res: Response) =>
+{
+    const { organizationId } = req.query as Record<string, string>;
+
+    if (!organizationId) {
+        return res.status(400).json({ error: 'organizationId is required' });
+    }
 
     try {
-        const credentials = await getZohoCredentials(organizationId);
-        if (!credentials) {
-            return res.status(400).json({ error: 'Zoho account not connected' });
-        }
+        const { credentials, accessToken } = await getValidZohoAuth(organizationId);
 
-        let accessToken = credentials.accessToken;
-        if (Date.now() >= credentials.expiresAt - 60000) {
-            const newTokens = await refreshZohoToken(credentials.refreshToken);
-            accessToken = newTokens.accessToken;
-            await updateZohoTokens(organizationId, newTokens);
-        }
-
-        const emailData: any = {
-            fromAddress: credentials.emailAddress,
-            toAddress: to,
-            subject,
-            content: body,
-            mailFormat: 'html'
-        };
-        if (cc) emailData.ccAddress = cc;
-        if (bcc) emailData.bccAddress = bcc;
-
-        const response = await axios.post(
-            `${ZOHO_CONFIG.apiUrl}/accounts/${credentials.accountId}/messages`,
-            emailData,
+        const response = await axios.get(
+            `${ZOHO_CONFIG.apiUrl}/accounts/${credentials.accountId}/folders`,
             {
-                headers: {
-                    Authorization: `Zoho-oauthtoken ${accessToken}`,
-                    'Content-Type': 'application/json'
-                }
+                headers: { Authorization: `Zoho-oauthtoken ${accessToken}` }
             }
         );
 
+        res.json({ success: true, data: response.data });
+    } catch (error: any) {
+        // eslint-disable-next-line no-console
+        console.error('Fetch folders error:', error.response?.data || error.message);
+        res.status(500).json({ error: 'Failed to fetch folders', details: error.response?.data?.message || error.message });
+    }
+});
+
+// Step 4: Send email (supports attachments)
+router.post('/zoho/send-email', upload.array('attachments'), async (req: Request, res: Response) =>
+{
+    const { organizationId, to, subject, body, cc, bcc } = req.body;
+    const files = (req.files as Express.Multer.File[]) || [];
+
+    const normalizeList = (value: string | string[] | undefined) =>
+    {
+        if (!value) return undefined;
+        return Array.isArray(value) ? value.filter(Boolean).join(',') : value;
+    };
+
+    const toAddress = normalizeList(to);
+    if (!toAddress) {
+        return res.status(400).json({ error: 'Recipient (to) is required' });
+    }
+
+    const ccAddress = normalizeList(cc);
+    const bccAddress = normalizeList(bcc);
+
+    try {
+        const { credentials, accessToken } = await getValidZohoAuth(organizationId);
+
+        const emailData: Record<string, string> = {
+            fromAddress: credentials.emailAddress,
+            toAddress,
+            subject: subject || '',
+            content: body || '',
+            mailFormat: 'html'
+        };
+        if (ccAddress) emailData.ccAddress = ccAddress;
+        if (bccAddress) emailData.bccAddress = bccAddress;
+
+        const formData = new FormData();
+        for (const [ key, value ] of Object.entries(emailData)) {
+            formData.append(key, value);
+        }
+
+        if (files.length) {
+            for (const file of files) {
+                formData.append('attachments', file.buffer, {
+                    filename: file.originalname,
+                    contentType: file.mimetype
+                });
+            }
+        }
+
+        const response = await axios.post(
+            `${ZOHO_CONFIG.apiUrl}/accounts/${credentials.accountId}/messages`,
+            formData,
+            {
+                headers: {
+                    Authorization: `Zoho-oauthtoken ${accessToken}`,
+                    ...formData.getHeaders()
+                },
+                maxContentLength: Infinity,
+                maxBodyLength: Infinity
+            }
+        );
 
         console.log('Email sent, response:', response.data);
 
@@ -222,7 +295,110 @@ router.post('/zoho/send-email', async (req: Request, res: Response) =>
     } catch (error: any) {
         // eslint-disable-next-line no-console
         console.error('Send email error:', error.response?.data || error.message);
-        res.status(500).json({ error: 'Failed to send email', details: error.response?.data?.message });
+        res.status(500).json({ error: 'Failed to send email', details: error.response?.data?.message || error.message });
+    }
+});
+
+// Step 5: Fetch mails from a folder
+router.get('/zoho/messages', async (req: Request, res: Response) =>
+{
+    const { organizationId, folderId, limit, start } = req.query as Record<string, string>;
+
+    if (!organizationId) {
+        return res.status(400).json({ error: 'organizationId is required' });
+    }
+    if (!folderId) {
+        return res.status(400).json({ error: 'folderId is required (Zoho folder numeric id)' });
+    }
+
+    const parsedLimit = Math.min(Math.max(Number(limit) || 20, 1), 50);
+    const parsedStart = Math.max(Number(start) || 0, 0);
+
+    try {
+        const { credentials, accessToken } = await getValidZohoAuth(organizationId);
+
+        const response = await axios.get(
+            `${ZOHO_CONFIG.apiUrl}/accounts/${credentials.accountId}/folders/${folderId}/messages`,
+            {
+                params: { limit: parsedLimit, start: parsedStart },
+                headers: { Authorization: `Zoho-oauthtoken ${accessToken}` }
+            }
+        );
+
+        res.json({ success: true, data: response.data });
+    } catch (error: any) {
+        // eslint-disable-next-line no-console
+        console.error('Fetch messages error:', error.response?.data || error.message);
+        res.status(500).json({ error: 'Failed to fetch messages', details: error.response?.data?.message || error.message });
+    }
+});
+
+// Step 6: Fetch conversations in a folder
+router.get('/zoho/conversations', async (req: Request, res: Response) =>
+{
+    const { organizationId, folderId, limit, start } = req.query as Record<string, string>;
+
+    if (!organizationId) {
+        return res.status(400).json({ error: 'organizationId is required' });
+    }
+    if (!folderId) {
+        return res.status(400).json({ error: 'folderId is required (Zoho folder numeric id)' });
+    }
+
+    const parsedLimit = Math.min(Math.max(Number(limit) || 20, 1), 50);
+    const parsedStart = Math.max(Number(start) || 0, 0);
+
+    try {
+        const { credentials, accessToken } = await getValidZohoAuth(organizationId);
+
+        const response = await axios.get(
+            `${ZOHO_CONFIG.apiUrl}/accounts/${credentials.accountId}/folders/${folderId}/conversations`,
+            {
+                params: { limit: parsedLimit, start: parsedStart },
+                headers: { Authorization: `Zoho-oauthtoken ${accessToken}` }
+            }
+        );
+
+        res.json({ success: true, data: response.data });
+    } catch (error: any) {
+        // eslint-disable-next-line no-console
+        console.error('Fetch conversations error:', error.response?.data || error.message);
+        res.status(500).json({ error: 'Failed to fetch conversations', details: error.response?.data?.message || error.message });
+    }
+});
+
+// Step 7: Fetch all messages within a conversation (thread)
+router.get('/zoho/conversations/:conversationId/messages', async (req: Request, res: Response) =>
+{
+    const { organizationId, limit, start } = req.query as Record<string, string>;
+    const { conversationId } = req.params as Record<string, string>;
+
+    if (!organizationId) {
+        return res.status(400).json({ error: 'organizationId is required' });
+    }
+    if (!conversationId) {
+        return res.status(400).json({ error: 'conversationId is required' });
+    }
+
+    const parsedLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+    const parsedStart = Math.max(Number(start) || 0, 0);
+
+    try {
+        const { credentials, accessToken } = await getValidZohoAuth(organizationId);
+
+        const response = await axios.get(
+            `${ZOHO_CONFIG.apiUrl}/accounts/${credentials.accountId}/conversations/${conversationId}/messages`,
+            {
+                params: { limit: parsedLimit, start: parsedStart },
+                headers: { Authorization: `Zoho-oauthtoken ${accessToken}` }
+            }
+        );
+
+        res.json({ success: true, data: response.data });
+    } catch (error: any) {
+        // eslint-disable-next-line no-console
+        console.error('Fetch conversation messages error:', error.response?.data || error.message);
+        res.status(500).json({ error: 'Failed to fetch conversation messages', details: error.response?.data?.message || error.message });
     }
 });
 
